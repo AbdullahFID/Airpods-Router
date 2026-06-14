@@ -1,8 +1,3 @@
-//
-//  AirPodsRouterApp.swift
-//  AirPodsRouter
-//
-
 import SwiftUI
 import ServiceManagement
 
@@ -15,7 +10,6 @@ struct AirPodsRouterApp: App {
     @AppStorage("launchAtLogin") private var launchAtLogin = false
 
     var body: some Scene {
-        // Read-only binding; view re-renders when the Published value changes.
         MenuBarExtra(isInserted: .constant(audioService.showMenuBar)) {
             MenuBarView(
                 isEnabled: $isEnabled,

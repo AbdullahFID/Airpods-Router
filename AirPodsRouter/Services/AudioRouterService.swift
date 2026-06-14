@@ -18,6 +18,17 @@ final class AudioRouterService: ObservableObject {
         let name: String
     }
 
+    /// Live audio-quality state of the active output, derived from its
+    /// CoreAudio nominal sample rate. Bluetooth headsets run A2DP/AAC at
+    /// 44.1–48 kHz for high-quality playback, but collapse to ~16/24 kHz
+    /// when the system negotiates the HFP telephony profile (the "AirPods
+    /// sound like a phone call" problem this app exists to fix).
+    enum OutputQuality: Equatable {
+        case unknown          // not a Bluetooth output / can't tell
+        case high             // A2DP / AAC — full quality
+        case degraded         // HFP call profile — quality reduced
+    }
+
     static let shared = AudioRouterService()
 
     // MARK: - Published (UI)
@@ -29,6 +40,11 @@ final class AudioRouterService: ObservableObject {
     @Published var isStabilizing = false
     @Published var lastAction: String = "Ready"
     @Published var showMenuBar: Bool = true                // Controls visibility from App
+
+    // Quality of the current default output device.
+    @Published var outputQuality: OutputQuality = .unknown
+    @Published var outputSampleRate: Double = 0
+    @Published var activeOutputName: String = ""
 
     // MARK: - Private
     private let debounceInterval: TimeInterval = 0.35
@@ -43,6 +59,10 @@ final class AudioRouterService: ObservableObject {
 
     // User may manually pick an input; when set ≠ built-in, we stop the auto-reassert.
     private var userDesiredInputID: AudioDeviceID?
+
+    // Per-device sample-rate listener used to track HFP/A2DP transitions live.
+    private var qualityListenerDevice: AudioDeviceID?
+    private var qualityListenerBlock: AudioObjectPropertyListenerBlock?
 
     // Heuristics
     private let headphoneNameHints = [
@@ -155,6 +175,69 @@ final class AudioRouterService: ObservableObject {
         availableInputs   = detectInputs()
         selectedInputID   = getDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice)
         macBookMic        = resolveBuiltInMic()
+        updateOutputQuality()
+    }
+
+    // MARK: - Output quality (A2DP vs HFP)
+
+    /// Classify the current default output device's quality from its sample rate
+    /// and (re)attach a listener so we react the instant macOS flips A2DP↔HFP.
+    private func updateOutputQuality() {
+        guard let outID = getDefaultDevice(selector: kAudioHardwarePropertyDefaultOutputDevice) else {
+            outputQuality = .unknown; outputSampleRate = 0; activeOutputName = ""
+            attachQualityListener(to: nil)
+            return
+        }
+        activeOutputName = deviceName(outID)
+        let rate = nominalSampleRate(outID)
+        outputSampleRate = rate
+
+        if isBluetooth(outID) {
+            if rate >= 44_100 {
+                outputQuality = .high
+            } else if rate > 0 && rate <= 24_000 {
+                outputQuality = .degraded
+            } else {
+                outputQuality = .unknown
+            }
+            attachQualityListener(to: outID)
+        } else {
+            outputQuality = .unknown
+            attachQualityListener(to: nil)
+        }
+    }
+
+    private func nominalSampleRate(_ id: AudioDeviceID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: Double = 0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
+    }
+
+    private func attachQualityListener(to id: AudioDeviceID?) {
+        if qualityListenerDevice == id { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if let old = qualityListenerDevice, let blk = qualityListenerBlock {
+            AudioObjectRemovePropertyListenerBlock(old, &addr, DispatchQueue.main, blk)
+        }
+        qualityListenerDevice = nil
+        qualityListenerBlock = nil
+        guard let id else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async { self?.updateOutputQuality() }
+        }
+        AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main, block)
+        qualityListenerDevice = id
+        qualityListenerBlock = block
     }
 
     private func updateMenuBarVisibility() {
@@ -234,6 +317,14 @@ final class AudioRouterService: ObservableObject {
                 DispatchQueue.main,
                 l.block
             )
+        }
+        if let old = qualityListenerDevice, let blk = qualityListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(old, &addr, DispatchQueue.main, blk)
         }
         debounceTimer?.invalidate()
         reassertTimer?.invalidate()

@@ -2,8 +2,6 @@
 //  LaunchAtLoginService.swift
 //  AirPodsRouter
 //
-//  Created by Abdullah Khan on 2025-10-17.
-//
 
 import Foundation
 import ServiceManagement

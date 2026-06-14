@@ -5,10 +5,13 @@ Modern macOS menu bar utility that **auto-routes audio** when Bluetooth headphon
 * **Output:** your headphones
 * **Input:** **MacBook built-in microphone** (to avoid the quality drop/glitches that happen when the AirPods mic steals the input)
 * **Auto-stabilizes** input for a few seconds after connect to prevent HFP flip-backs
+* **Live quality indicator:** tells you at a glance whether your output is **High Quality (AAC)** or has dropped into **Call Mode (HFP)** — with a one-tap **Fix**
+* **Best-effort battery:** shows L/R/Case % when macOS exposes it
 * **Optional manual override:** quickly pick another input from the app popover
 * **Auto-hide menu icon** when no Bluetooth audio output is connected
+* **Native Liquid Glass** UI
 
-> Requires **macOS 15+** (Sequoia/Tahoe), Apple Silicon or Intel.
+> Requires **macOS 26+** (Tahoe), Apple Silicon or Intel.
 
 ---
 
@@ -37,9 +40,21 @@ AirPodsRouter watches for Bluetooth audio outputs. When one connects:
 2. Sets **System Output (alerts)** → the headphones
 3. Sets **Default Input** → **built-in microphone**
 4. **Reasserts** the input briefly (~4 s) to defeat late HFP flips
-5. Hides the menu icon when no BT audio device is present
+5. **Watches the output's sample rate** (via CoreAudio) so it can flag the moment macOS flips A2DP↔HFP and show a quality badge
+6. Hides the menu icon when no BT audio device is present
 
 You can still change the input manually from the app popover; manual choice is respected.
+
+---
+
+## AirPods controls & private APIs (the honest version)
+
+People often ask for **noise-control (ANC/Transparency) toggling** and **rich battery** inside the app. On macOS that turns out to be a dead end for a normal app:
+
+* The system frameworks that expose this (`AudioAccessoryServices`, `BluetoothManager`) are real and have exactly the right methods (`setListeningMode:`, `batteryInfo`, …), **but** they're gated behind **restricted, Apple-only entitlements** (`com.apple.AudioAccessoryServices`, `com.apple.bluetooth.internal/system`). A third-party / personal-team build that declares them is **refused launch by the system**.
+* The "raw AAP-over-L2CAP" trick used on **Linux/Windows/Android** doesn't apply on macOS, because macOS's own `bluetoothd` already owns that authenticated channel.
+
+So instead of shipping something that can't work, AirPodsRouter focuses on what's genuinely useful **with public APIs**: rock-solid routing, the **A2DP-vs-HFP quality indicator**, and **best-effort battery** via `system_profiler` (shown only when macOS exposes it — some models, e.g. AirPods Max over classic Bluetooth, report nothing).
 
 ---
 
@@ -165,7 +180,8 @@ Idgaf u can abuse my code lmao
 ## Acknowledgements
 
 * Core Audio HAL (public frameworks)
-* Inspiration: the old “AirPodsSanity” idea—updated for modern macOS with a slick, glassy SwiftUI UI.
+* Native **Liquid Glass** (SwiftUI, macOS 26 Tahoe)
+* Inspiration: the old “AirPodsSanity” idea—updated for modern macOS.
 
 P.S Im too broke for an apple dev account if someone wants to idk help make this a proper dmg lmk
 
