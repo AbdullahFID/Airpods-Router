@@ -11,7 +11,7 @@ Modern macOS menu bar utility that **auto-routes audio** when Bluetooth headphon
 * **Auto-hide menu icon** when no Bluetooth audio output is connected
 * **Native Liquid Glass** UI
 
-> Requires **macOS 26+** (Tahoe), Apple Silicon or Intel.
+> Requires **macOS 26 Tahoe or later**, Apple Silicon or Intel. Verified on **macOS 27**.
 
 ---
 
@@ -53,6 +53,7 @@ People often ask for **noise-control (ANC/Transparency) toggling** and **rich ba
 
 * The system frameworks that expose this (`AudioAccessoryServices`, `BluetoothManager`) are real and have exactly the right methods (`setListeningMode:`, `batteryInfo`, …), **but** they're gated behind **restricted, Apple-only entitlements** (`com.apple.AudioAccessoryServices`, `com.apple.bluetooth.internal/system`). A third-party / personal-team build that declares them is **refused launch by the system**.
 * The "raw AAP-over-L2CAP" trick used on **Linux/Windows/Android** doesn't apply on macOS, because macOS's own `bluetoothd` already owns that authenticated channel.
+* Re-checked on **macOS 27**: nothing changed. An unentitled process still gets `powered=0` / empty device lists from both frameworks, and Control Center still carries the same three restricted entitlements.
 
 So instead of shipping something that can't work, AirPodsRouter focuses on what's genuinely useful **with public APIs**: rock-solid routing, the **A2DP-vs-HFP quality indicator**, and **best-effort battery** via `system_profiler` (shown only when macOS exposes it — some models, e.g. AirPods Max over classic Bluetooth, report nothing).
 
@@ -82,6 +83,10 @@ So instead of shipping something that can't work, AirPodsRouter focuses on what'
 
 > Tip: In the app menu, enable **Launch at Login** if you want it always available.
 
+### Updating from 1.0
+
+Just replace the app in `/Applications`. Your Auto-Route setting and Launch at Login carry over automatically. 1.0 shipped without a proper bundle identifier, so **System Settings → General → Login Items** may briefly list two `AirPodsRouter` entries; you can switch the older one off (both open the same app, so it's harmless either way).
+
 ---
 
 ## Uninstall
@@ -100,7 +105,8 @@ So instead of shipping something that can't work, AirPodsRouter focuses on what'
 
 * The menu icon **auto-hides** when no Bluetooth audio output is present; it reappears when headphones connect.
 * Manual input selection in the popover **overrides** the auto-routing until you pick the built-in mic again.
-* Works with **any Bluetooth headphones**, not just AirPods.
+* Works with **any Bluetooth headphones** (Classic or LE), not just AirPods.
+* Wired headphones, USB headsets and AirPlay speakers are left alone — only devices macOS reports as Bluetooth are routed.
 
 ---
 
@@ -138,8 +144,10 @@ The stabilizer will hold it during connect flaps.
 Open **Console.app**, filter by “AudioRouter”, or run:
 
 ```bash
-log stream --style compact --predicate 'eventMessage CONTAINS "AudioRouter"'
+/usr/bin/log stream --style compact --predicate 'subsystem == "KhanStudios.AirPodsRouter"'
 ```
+
+(Use the full `/usr/bin/log` path — in zsh, plain `log` is a shell builtin.) You'll see every routing change plus lines like `Output quality high → degraded (24000 Hz, …)` whenever macOS flips into call mode.
 
 ---
 
@@ -151,6 +159,8 @@ log stream --style compact --predicate 'eventMessage CONTAINS "AudioRouter"'
 ---
 
 ## Build from source (optional)
+
+Needs Xcode 26 or later. A plain clone builds as-is — no extra files to add.
 
 ```bash
 # Release build

@@ -83,7 +83,6 @@ AirPodsRouter.dmg
 AirPodsRouter.app
 
 # Ignore local settings
-*.plist
 UserInterfaceState.xcuserstate
 
 # IDE metadata

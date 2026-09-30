@@ -12,11 +12,13 @@ import CoreAudio
 @available(macOS 15.0, *)
 struct MenuBarView: View {
     @Binding var isEnabled: Bool
-    @Binding var launchAtLogin: Bool
     @ObservedObject var audioService: AudioRouterService
     @ObservedObject private var status = AirPodsStatusService.shared
 
     @State private var showingQuitConfirmation = false
+    // Mirrors SMAppService rather than a stored flag: the user can remove the
+    // login item from System Settings, and register() can fail.
+    @State private var launchAtLogin = LaunchAtLoginService.isEnabled
 
     private var hasBluetooth: Bool { !audioService.connectedBTOutputs.isEmpty }
 
@@ -46,6 +48,10 @@ struct MenuBarView: View {
         }
         .onChange(of: audioService.connectedBTOutputs) { _, _ in
             status.refresh(matchingName: audioService.activeOutputName)
+        }
+        // The MenuBarExtra window becomes key each time the popover opens.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            launchAtLogin = LaunchAtLoginService.isEnabled
         }
     }
 
@@ -335,7 +341,13 @@ struct MenuBarView: View {
 
     private var settingsView: some View {
         VStack(spacing: 12) {
-            Toggle(isOn: $launchAtLogin.animation(.spring(response: 0.4, dampingFraction: 0.8))) {
+            Toggle(isOn: Binding(
+                get: { launchAtLogin },
+                set: { wanted in
+                    if wanted { LaunchAtLoginService.enable() } else { LaunchAtLoginService.disable() }
+                    launchAtLogin = LaunchAtLoginService.isEnabled
+                }
+            ).animation(.spring(response: 0.4, dampingFraction: 0.8))) {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle().fill(Color.orange.opacity(0.16)).frame(width: 32, height: 32)
@@ -348,10 +360,6 @@ struct MenuBarView: View {
                 }
             }
             .toggleStyle(.switch)
-            .onChange(of: launchAtLogin) { _, newValue in
-                if newValue { _ = LaunchAtLoginService.enable() }
-                else { _ = LaunchAtLoginService.disable() }
-            }
 
             Button {
                 audioService.applyRoutingRule()

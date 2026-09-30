@@ -2,12 +2,13 @@
 //  AudioRouterService.swift
 //  AirPodsRouter
 //
-//  CoreAudio HAL version (no third-party deps). Requires macOS 15+.
+//  CoreAudio HAL version (no third-party deps). Requires macOS 26+.
 //
 
 import Foundation
 import CoreAudio
 import Combine
+import os
 
 @available(macOS 15.0, *)
 final class AudioRouterService: ObservableObject {
@@ -51,12 +52,6 @@ final class AudioRouterService: ObservableObject {
     private var debounceTimer: Timer?
     private var reassertTimer: Timer?
 
-    private struct PropertyListener {
-        var address: AudioObjectPropertyAddress
-        var block: AudioObjectPropertyListenerBlock
-    }
-    private var listeners: [PropertyListener] = []
-
     // User may manually pick an input; when set ≠ built-in, we stop the auto-reassert.
     private var userDesiredInputID: AudioDeviceID?
 
@@ -81,7 +76,7 @@ final class AudioRouterService: ObservableObject {
         lastAction = "Monitoring started"
         refreshCaches()
         updateMenuBarVisibility()
-        print("🎧 [AudioRouter] Monitoring started")
+        Log.router.notice("🎧 [AudioRouter] Monitoring started")
     }
 
     func stopMonitoring() {
@@ -90,14 +85,15 @@ final class AudioRouterService: ObservableObject {
         debounceTimer?.invalidate()
         reassertTimer?.invalidate()
         lastAction = "Monitoring stopped"
-        print("🎧 [AudioRouter] Monitoring stopped")
+        Log.router.notice("🎧 [AudioRouter] Monitoring stopped")
     }
 
     /// Called by UI; debounced to avoid flapping.
     func applyRoutingRule() {
         debounceTimer?.invalidate()
+        // Scheduled on the main run loop, so the block always fires on the main thread.
         debounceTimer = Timer.scheduledTimer(withTimeInterval: debounceInterval, repeats: false) { [weak self] _ in
-            self?.performRouting()
+            MainActor.assumeIsolated { self?.performRouting() }
         }
     }
 
@@ -132,6 +128,12 @@ final class AudioRouterService: ObservableObject {
         // SYSTEM/ALERTS → Bluetooth device
         _ = setDefaultDevice(selector: kAudioHardwarePropertyDefaultSystemOutputDevice, to: bt.id)
 
+        // A manual pick whose device has since vanished (unplugged, BT reconnect
+        // re-numbering) must not pin us away from the built-in mic forever.
+        if let desired = userDesiredInputID, !availableInputs.contains(where: { $0.id == desired }) {
+            userDesiredInputID = nil
+        }
+
         // INPUT → built-in mic, unless user explicitly picked something else
         if let desired = userDesiredInputID, desired != macBookMic?.id {
             _ = setDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice, to: desired)
@@ -157,14 +159,18 @@ final class AudioRouterService: ObservableObject {
         let deadline = Date().addingTimeInterval(duration)
 
         reassertTimer = Timer.scheduledTimer(withTimeInterval: step, repeats: true) { [weak self] t in
-            guard let self = self, self.isMonitoring else { t.invalidate(); self?.isStabilizing = false; return }
-            if Date() > deadline { t.invalidate(); self.isStabilizing = false; return }
-            if let desired = self.userDesiredInputID, desired != micID { t.invalidate(); self.isStabilizing = false; return }
-            if let cur = self.getDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice),
-               cur != micID {
-                _ = self.setDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice, to: micID)
-                print("🔁 [AudioRouter] Reasserted built-in mic")
+            let done = MainActor.assumeIsolated { () -> Bool in
+                guard let self = self, self.isMonitoring else { self?.isStabilizing = false; return true }
+                if Date() > deadline { self.isStabilizing = false; return true }
+                if let desired = self.userDesiredInputID, desired != micID { self.isStabilizing = false; return true }
+                if let cur = self.getDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice),
+                   cur != micID {
+                    _ = self.setDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice, to: micID)
+                    Log.router.notice("🔁 [AudioRouter] Reasserted built-in mic")
+                }
+                return false
             }
+            if done { t.invalidate() }
         }
     }
 
@@ -192,10 +198,13 @@ final class AudioRouterService: ObservableObject {
         let rate = nominalSampleRate(outID)
         outputSampleRate = rate
 
+        let previous = outputQuality
         if isBluetooth(outID) {
+            // A2DP (SBC/AAC) only ever runs at 44.1/48 kHz; anything lower is a
+            // voice profile (HFP narrow/wide/super-wideband at 8–32 kHz).
             if rate >= 44_100 {
                 outputQuality = .high
-            } else if rate > 0 && rate <= 24_000 {
+            } else if rate > 0 {
                 outputQuality = .degraded
             } else {
                 outputQuality = .unknown
@@ -204,6 +213,9 @@ final class AudioRouterService: ObservableObject {
         } else {
             outputQuality = .unknown
             attachQualityListener(to: nil)
+        }
+        if outputQuality != previous {
+            Log.router.notice("🎚️ [AudioRouter] Output quality \(String(describing: previous), privacy: .public) → \(String(describing: self.outputQuality), privacy: .public) (\(Int(rate)) Hz, \(self.activeOutputName, privacy: .public))")
         }
     }
 
@@ -260,7 +272,11 @@ final class AudioRouterService: ObservableObject {
     }
 
     private func resolveBuiltInMic() -> DeviceInfo? {
-        detectInputs().first { isBuiltInMicName($0.name) }
+        let inputs = detectInputs()
+        // Transport type is locale-independent and also covers iMac/"Microphone"
+        // naming; the name match is only a fallback for odd drivers.
+        return inputs.first { transportType($0.id) == kAudioDeviceTransportTypeBuiltIn }
+            ?? inputs.first { isBuiltInMicName($0.name) }
     }
 
     // MARK: - HAL listeners
@@ -299,35 +315,14 @@ final class AudioRouterService: ObservableObject {
         let block: AudioObjectPropertyListenerBlock = { _, _ in
             DispatchQueue.main.async { handler() }
         }
+        // System-object listeners live for the whole process (`shared` is never
+        // released), so they are intentionally never removed.
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &addr,
             DispatchQueue.main,
             block
         )
-        listeners.append(PropertyListener(address: addr, block: block))
-    }
-
-    deinit {
-        for l in listeners {
-            var addr = l.address
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &addr,
-                DispatchQueue.main,
-                l.block
-            )
-        }
-        if let old = qualityListenerDevice, let blk = qualityListenerBlock {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyNominalSampleRate,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(old, &addr, DispatchQueue.main, blk)
-        }
-        debounceTimer?.invalidate()
-        reassertTimer?.invalidate()
     }
 
     // MARK: - HAL helpers
@@ -418,8 +413,8 @@ final class AudioRouterService: ObservableObject {
         return Int(dataSize) / MemoryLayout<AudioStreamID>.size
     }
 
-    private func isBluetooth(_ id: AudioDeviceID) -> Bool {
-        // Strong check: kAudioDevicePropertyTransportType == Bluetooth
+    /// nil when the HAL can't report a transport (distinct from a real value).
+    private func transportType(_ id: AudioDeviceID) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -427,13 +422,19 @@ final class AudioRouterService: ObservableObject {
         )
         var transport: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport) == noErr {
-            if transport == kAudioDeviceTransportTypeBluetooth { return true }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport) == noErr else { return nil }
+        return transport
+    }
+
+    private func isBluetooth(_ id: AudioDeviceID) -> Bool {
+        if let transport = transportType(id) {
+            // A known transport is authoritative: name hints would otherwise
+            // misclassify wired "External Headphones", USB headsets and AirPlay.
+            return transport == kAudioDeviceTransportTypeBluetooth
+                || transport == kAudioDeviceTransportTypeBluetoothLE
         }
-        // Soft check: names with common hints
         let n = deviceName(id).lowercased()
-        if headphoneNameHints.contains(where: { n.contains($0) }) { return true }
-        return false
+        return headphoneNameHints.contains(where: { n.contains($0) })
     }
 
     private func isBuiltInMicName(_ name: String) -> Bool {
@@ -474,11 +475,11 @@ final class AudioRouterService: ObservableObject {
                 case kAudioHardwarePropertyDefaultInputDevice:         tag = "Input"
                 default:                                               tag = "Device"
                 }
-                print("✅ [AudioRouter] \(tag) → \(name)")
+                Log.router.notice("✅ [AudioRouter] \(tag, privacy: .public) → \(name, privacy: .public)")
             }
             return true
         } else {
-            print("❌ [AudioRouter] Failed to set default (selector \(selector)) OSStatus=\(status)")
+            Log.router.error("❌ [AudioRouter] Failed to set default (selector \(selector)) to device \(id) OSStatus=\(status)")
             return false
         }
     }

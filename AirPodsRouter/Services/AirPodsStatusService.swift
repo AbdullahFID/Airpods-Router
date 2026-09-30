@@ -16,13 +16,14 @@
 
 import Foundation
 import Combine
+import os
 
 @available(macOS 15.0, *)
 final class AirPodsStatusService: ObservableObject {
 
     static let shared = AirPodsStatusService()
 
-    struct Battery: Equatable {
+    nonisolated struct Battery: Equatable, Sendable {
         var left: Int?
         var right: Int?
         var single: Int?
@@ -43,6 +44,10 @@ final class AirPodsStatusService: ObservableObject {
 
     private var inFlight = false
     private let queue = DispatchQueue(label: "airpodsrouter.battery", qos: .utility)
+
+    /// system_profiler normally answers in ~150 ms; past this it is wedged on
+    /// bluetoothd and would otherwise block every future refresh via `inFlight`.
+    private nonisolated static let profilerTimeout: TimeInterval = 10
 
     private init() {}
 
@@ -69,16 +74,26 @@ final class AirPodsStatusService: ObservableObject {
         }
     }
 
-    private static func queryBattery(matchingName: String?) -> (name: String, battery: Battery)? {
+    private nonisolated static func queryBattery(matchingName: String?) -> (name: String, battery: Battery)? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
         proc.arguments = ["-json", "SPBluetoothDataType"]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch { return nil }
+        do { try proc.run() } catch {
+            Log.status.error("❌ [AirPodsStatus] system_profiler failed to launch: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + profilerTimeout) {
+            if proc.isRunning {
+                Log.status.error("⏱️ [AirPodsStatus] system_profiler timed out; terminating")
+                proc.terminate()
+            }
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        guard proc.terminationReason == .exit, proc.terminationStatus == 0 else { return nil }
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
@@ -106,7 +121,7 @@ final class AirPodsStatusService: ObservableObject {
         return nil
     }
 
-    private static func parse(_ p: [String: Any]) -> Battery {
+    private nonisolated static func parse(_ p: [String: Any]) -> Battery {
         func level(_ any: Any?) -> Int? {
             guard let s = any as? String else { return nil }
             let digits = s.filter(\.isNumber)

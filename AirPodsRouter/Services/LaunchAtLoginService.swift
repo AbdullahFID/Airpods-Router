@@ -5,6 +5,7 @@
 
 import Foundation
 import ServiceManagement
+import os
 
 /// Manages launch-at-login functionality using SMAppService
 final class LaunchAtLoginService {
@@ -13,10 +14,10 @@ final class LaunchAtLoginService {
     static func enable() -> Bool {
         do {
             try SMAppService.mainApp.register()
-            print("✅ [LaunchAtLogin] Registered")
+            Log.app.notice("✅ [LaunchAtLogin] Registered")
             return true
         } catch {
-            print("❌ [LaunchAtLogin] Failed to register: \(error)")
+            Log.app.error("❌ [LaunchAtLogin] Failed to register: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }
@@ -25,10 +26,10 @@ final class LaunchAtLoginService {
     static func disable() -> Bool {
         do {
             try SMAppService.mainApp.unregister()
-            print("✅ [LaunchAtLogin] Unregistered")
+            Log.app.notice("✅ [LaunchAtLogin] Unregistered")
             return true
         } catch {
-            print("❌ [LaunchAtLogin] Failed to unregister: \(error)")
+            Log.app.error("❌ [LaunchAtLogin] Failed to unregister: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }
